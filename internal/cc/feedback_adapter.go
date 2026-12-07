@@ -20,6 +20,17 @@ import (
 // so we don't need to reparse.
 const TwccExtensionAttributesKey = iota
 
+const (
+	// feedbackHistoryMaxAge is how long a sent packet stays in the history.
+	// Feedback for a packet normally arrives within one feedback interval plus
+	// one round trip, so this leaves ample room for late reports.
+	feedbackHistoryMaxAge = 2 * time.Second
+	// feedbackHistoryMaxSize bounds memory at high packet rates. It is kept
+	// below half of the 16-bit sequence space so that entries can never alias
+	// after a sequence number wrap.
+	feedbackHistoryMaxSize = 1 << 14
+)
+
 // TargetBitrateKey identifies a func() int returning the current target bitrate in bits per second.
 type TargetBitrateKey struct{}
 
@@ -39,7 +50,7 @@ type FeedbackAdapter struct {
 
 // NewFeedbackAdapter returns a new FeedbackAdapter.
 func NewFeedbackAdapter() *FeedbackAdapter {
-	return &FeedbackAdapter{history: newFeedbackHistory(250)}
+	return &FeedbackAdapter{history: newFeedbackHistory(feedbackHistoryMaxSize, feedbackHistoryMaxAge)}
 }
 
 func (f *FeedbackAdapter) onSentRFC8888(ts time.Time, header *rtp.Header, size int) error {
@@ -258,13 +269,15 @@ type feedbackHistoryKey struct {
 
 type feedbackHistory struct {
 	size      int
+	maxAge    time.Duration
 	evictList *list.List
 	items     map[feedbackHistoryKey]*list.Element
 }
 
-func newFeedbackHistory(size int) *feedbackHistory {
+func newFeedbackHistory(size int, maxAge time.Duration) *feedbackHistory {
 	return &feedbackHistory{
 		size:      size,
+		maxAge:    maxAge,
 		evictList: list.New(),
 		items:     make(map[feedbackHistoryKey]*list.Element),
 	}
@@ -299,6 +312,16 @@ func (f *feedbackHistory) add(ack Acknowledgment) {
 	// Evict if necessary
 	if f.evictList.Len() > f.size {
 		f.removeOldest()
+	}
+	if f.maxAge > 0 {
+		deadline := ack.Departure.Add(-f.maxAge)
+		for ent := f.evictList.Back(); ent != nil; ent = f.evictList.Back() {
+			oldest, ok := ent.Value.(Acknowledgment)
+			if ok && !oldest.Departure.Before(deadline) {
+				break
+			}
+			f.removeOldest()
+		}
 	}
 }
 

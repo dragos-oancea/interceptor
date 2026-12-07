@@ -1190,3 +1190,57 @@ func TestFeedbackAdapterTWCCReferenceRollover(t *testing.T) {
 		}
 	}
 }
+
+func TestFeedbackAdapterTWCCManyPacketsPerReport(t *testing.T) {
+	const count = 1000
+	adapter := NewFeedbackAdapter()
+	attributes := interceptor.Attributes{TwccExtensionAttributesKey: hdrExtID}
+	start := time.Time{}.Add(time.Hour)
+	deltas := make([]*rtcp.RecvDelta, 0, count)
+	for seq := range uint16(count) {
+		packet := getPacketWithTransportCCExt(t, seq)
+		require.NoError(t, adapter.OnSent(start.Add(time.Duration(seq)*100*time.Microsecond), &packet.Header, 1200, attributes))
+		deltas = append(deltas, &rtcp.RecvDelta{Type: rtcp.TypeTCCPacketReceivedSmallDelta, Delta: 250})
+	}
+
+	acks, err := adapter.OnTransportCCFeedback(time.Time{}, &rtcp.TransportLayerCC{
+		PacketStatusCount: count,
+		PacketChunks: []rtcp.PacketStatusChunk{&rtcp.RunLengthChunk{
+			PacketStatusSymbol: rtcp.TypeTCCPacketReceivedSmallDelta, RunLength: count,
+		}},
+		RecvDeltas: deltas,
+	})
+	require.NoError(t, err)
+	require.Len(t, acks, count)
+	for i, ack := range acks {
+		assert.Equal(t, uint16(i), ack.SequenceNumber) //nolint:gosec // Small test sequence.
+		assert.False(t, ack.Arrival.IsZero())
+	}
+}
+
+func TestFeedbackHistoryEviction(t *testing.T) {
+	t.Run("by age", func(t *testing.T) {
+		history := newFeedbackHistory(100, time.Second)
+		start := time.Time{}.Add(time.Hour)
+		history.add(Acknowledgment{SequenceNumber: 1, Departure: start})
+		history.add(Acknowledgment{SequenceNumber: 2, Departure: start.Add(500 * time.Millisecond)})
+		history.add(Acknowledgment{SequenceNumber: 3, Departure: start.Add(1500 * time.Millisecond)})
+
+		_, ok := history.get(feedbackHistoryKey{sequenceNumber: 1})
+		assert.False(t, ok, "packet older than max age must be evicted")
+		_, ok = history.get(feedbackHistoryKey{sequenceNumber: 2})
+		assert.True(t, ok)
+		_, ok = history.get(feedbackHistoryKey{sequenceNumber: 3})
+		assert.True(t, ok)
+	})
+
+	t.Run("by size", func(t *testing.T) {
+		history := newFeedbackHistory(2, time.Second)
+		for seq := range uint16(3) {
+			history.add(Acknowledgment{SequenceNumber: seq})
+		}
+		assert.Len(t, history.items, 2)
+		_, ok := history.get(feedbackHistoryKey{sequenceNumber: 0})
+		assert.False(t, ok)
+	})
+}
