@@ -386,3 +386,56 @@ func TestSenderInterceptor_RepairKeepsMediaSSRC(t *testing.T) {
 		})
 	}
 }
+
+func TestSenderInterceptor_UsesArrivalTimeAttribute(t *testing.T) {
+	mt := &test.MockTime{}
+	start := time.Date(2009, time.November, 10, 23, 0, 0, 0, time.UTC)
+	mt.SetNow(start)
+	mTick := &test.MockTicker{C: make(chan time.Time)}
+	f, err := NewSenderInterceptor(
+		SendNow(mt.Now),
+		SendTicker(func(time.Duration) Ticker { return mTick }),
+	)
+	assert.NoError(t, err)
+
+	sender, err := f.NewInterceptor("")
+	assert.NoError(t, err)
+
+	extensions := []interceptor.RTPHeaderExtension{{URI: transportCCURI, ID: 1}}
+	stream := test.NewMockStream(&interceptor.StreamInfo{SSRC: 1, RTPHeaderExtensions: extensions}, sender)
+	defer func() {
+		assert.NoError(t, stream.Close())
+	}()
+
+	var seq uint16
+	reader := sender.BindRemoteStream(&interceptor.StreamInfo{SSRC: 2, RTPHeaderExtensions: extensions},
+		interceptor.RTPReaderFunc(func(b []byte, _ interceptor.Attributes) (int, interceptor.Attributes, error) {
+			hdr := rtp.Header{Version: 2, SSRC: 2}
+			tcc, marshalErr := (&rtp.TransportCCExtension{TransportSequence: seq}).Marshal()
+			assert.NoError(t, marshalErr)
+			assert.NoError(t, hdr.SetExtension(1, tcc))
+			raw, marshalErr := (&rtp.Packet{Header: hdr}).Marshal()
+			assert.NoError(t, marshalErr)
+
+			attrs := interceptor.Attributes{}
+			attrs.SetArrivalTime(start.Add(time.Duration(seq) * 10 * time.Millisecond))
+			seq++
+
+			return copy(b, raw), attrs, nil
+		}))
+
+	// The clock does not move, so all spacing must come from the attribute.
+	for range 3 {
+		_, _, err = reader.Read(make([]byte, 1500), nil)
+		assert.NoError(t, err)
+	}
+	mTick.Tick(mt.Now())
+
+	pkts := <-stream.WrittenRTCP()
+	assert.Equal(t, 1, len(pkts))
+	cc, ok := pkts[0].(*rtcp.TransportLayerCC)
+	assert.True(t, ok)
+	assert.Len(t, cc.RecvDeltas, 3)
+	assert.Equal(t, int64(10_000), cc.RecvDeltas[1].Delta)
+	assert.Equal(t, int64(10_000), cc.RecvDeltas[2].Delta)
+}

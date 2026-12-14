@@ -5,6 +5,7 @@ package interceptor
 
 import (
 	"testing"
+	"time"
 
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
@@ -161,4 +162,16 @@ func TestAttributesGetRTCPPackets(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestAttributesArrivalTime(t *testing.T) {
+	attributes := Attributes{}
+	_, ok := attributes.GetArrivalTime()
+	assert.False(t, ok)
+
+	arrival := time.Date(2026, time.December, 14, 23, 0, 0, 0, time.UTC)
+	attributes.SetArrivalTime(arrival)
+	got, ok := attributes.GetArrivalTime()
+	assert.True(t, ok)
+	assert.Equal(t, arrival, got)
 }
